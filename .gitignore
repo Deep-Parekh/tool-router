@@ -1,0 +1,32 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments (uv creates .venv by default)
+.venv/
+.uv/
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+
+# uv lock and cache files
+.uv-cache/
+uv.lock
+
+# Logs and temp files
+*.log
+*.tmp
+*.temp
+
+# IDE / editor settings
+.vscode/
+.idea/
+*.swp
+
+# OS-specific files
+.DS_Store
+Thumbs.db
