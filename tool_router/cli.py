@@ -32,7 +32,26 @@ def call(
     typer.echo(json.dumps(result.model_dump(), indent=2))
 
 @app.command()
-def serve(stdio: bool = typer.Option(True, help="Run a minimal stdio server (placeholder).")) -> None:
-    """Start a minimal stdio JSON-RPC server (stub)."""
-    typer.echo("JSON-RPC stdio server is not implemented yet.", err=True)
-    raise SystemExit(1)
+def serve(
+    stdio: bool = typer.Option(True, help="Run a stdio JSON-RPC server."),
+    repo_root: str = typer.Option(".", help="Repository root."),
+    read_only: bool = typer.Option(False, help="Run in read-only mode."),
+    log_json: bool = typer.Option(False, help="Output JSON logs."),
+) -> None:
+    """Start a stdio JSON-RPC server exposing tool_router.route."""
+    import anyio
+    from .adapters.jsonrpc_server import run_stdio_server
+    
+    config = RouterConfig(
+        repo_root=repo_root,
+        read_only=read_only,
+        log_json=log_json
+    )
+    
+    try:
+        anyio.run(run_stdio_server, config)
+    except KeyboardInterrupt:
+        typer.echo("Server stopped.", err=True)
+    except Exception as e:
+        typer.echo(f"Server error: {e}", err=True)
+        raise SystemExit(1)

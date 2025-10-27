@@ -17,13 +17,40 @@ class GitClient(ToolClient):
         self.read_only = read_only
 
     def list_tools(self) -> Iterable[str]:
+        """List all available git tools.
+        
+        Returns:
+            List of git tool names
+        """
         return ["git.status", "git.add", "git.commit", "git.branch", "git.checkout", "git.push"]
 
     def _run(self, cmd: str) -> tuple[int, str, str]:
+        """Execute a git command and return the result.
+        
+        Args:
+            cmd: Git command string to execute
+            
+        Returns:
+            Tuple of (return_code, stdout, stderr)
+        """
         proc = subprocess.run(shlex.split(cmd), cwd=self.repo_root, capture_output=True, text=True)
         return proc.returncode, proc.stdout, proc.stderr
 
     async def invoke(self, name: str, arguments: dict[str, Any], *, dry_run: bool, timeout_s: float | None) -> dict:
+        """Invoke a git tool by name.
+        
+        Args:
+            name: The git tool name
+            arguments: Tool arguments
+            dry_run: If True, don't perform mutations
+            timeout_s: Timeout in seconds (unused for git commands)
+            
+        Returns:
+            Tool result dictionary
+            
+        Raises:
+            ValueError: If tool name is unknown
+        """
         if name == "git.status":
             return self._status()
         if name == "git.add":
@@ -39,16 +66,39 @@ class GitClient(ToolClient):
         raise ValueError(f"Unknown git tool: {name}")
 
     async def close(self) -> None:
+        """Close the git client (no resources to cleanup)."""
         return None
 
     # ---- Implementations --------------------------------------------------
     def _status(self) -> dict:
+        """Get git repository status.
+        
+        Returns:
+            Dict containing git status output
+            
+        Raises:
+            RuntimeError: If git command fails
+        """
         code, out, err = self._run("git status --porcelain=v1 -b")
         if code != 0:
             raise RuntimeError(err.strip())
         return {"status": out}
 
     async def _add(self, paths: list[str] | None = None, add_all: bool = False, *, dry_run: bool) -> dict:
+        """Stage files for commit.
+        
+        Args:
+            paths: List of file paths to stage
+            add_all: If True, stage all changes
+            dry_run: If True, don't actually stage files
+            
+        Returns:
+            Dict indicating success or dry-run status
+            
+        Raises:
+            ValueError: If paths not provided when add_all=False
+            RuntimeError: If git command fails
+        """
         if dry_run or self.read_only:
             return {"dry_run": True}
         if add_all:
@@ -64,6 +114,21 @@ class GitClient(ToolClient):
         return {"ok": True}
 
     async def _commit(self, message: str, signoff: bool = False, allow_empty: bool = False, *, dry_run: bool) -> dict:
+        """Commit staged changes.
+        
+        Args:
+            message: Commit message
+            signoff: Add Signed-off-by line
+            allow_empty: Allow empty commits
+            dry_run: If True, don't actually commit
+            
+        Returns:
+            Dict containing commit info or dry-run status
+            
+        Raises:
+            ValueError: If message is empty
+            RuntimeError: If git command fails
+        """
         if dry_run or self.read_only:
             return {"dry_run": True, "message": message}
         message = message.replace("\n", "\n").strip()
@@ -81,6 +146,20 @@ class GitClient(ToolClient):
         return {"commit": out.strip()}
 
     async def _branch(self, name: str | None = None, list_only: bool = False, *, dry_run: bool) -> dict:
+        """Create a new branch or list existing branches.
+        
+        Args:
+            name: Branch name to create
+            list_only: If True, only list branches
+            dry_run: If True, don't actually create branch
+            
+        Returns:
+            Dict containing branch info or list of branches
+            
+        Raises:
+            ValueError: If name not provided when list_only=False
+            RuntimeError: If git command fails
+        """
         if list_only:
             code, out, err = self._run("git branch --list --format='%(refname:short)'")
             if code != 0:
@@ -97,6 +176,19 @@ class GitClient(ToolClient):
         return {"created": name}
 
     async def _checkout(self, name: str, create: bool = False, *, dry_run: bool) -> dict:
+        """Checkout a branch.
+        
+        Args:
+            name: Branch name to checkout
+            create: If True, create branch if it doesn't exist
+            dry_run: If True, don't actually checkout
+            
+        Returns:
+            Dict indicating checkout success or dry-run status
+            
+        Raises:
+            RuntimeError: If git command fails
+        """
         if dry_run or self.read_only:
             return {"dry_run": True, "would_checkout": name, "create": create}
         cmd = "git checkout -b" if create else "git checkout"
@@ -106,6 +198,20 @@ class GitClient(ToolClient):
         return {"checked_out": name}
 
     async def _push(self, remote: str = "origin", branch: str | None = None, set_upstream: bool = True, *, dry_run: bool) -> dict:
+        """Push commits to remote repository.
+        
+        Args:
+            remote: Remote repository name
+            branch: Branch to push (if None, push current branch)
+            set_upstream: If True, set upstream tracking
+            dry_run: If True, don't actually push
+            
+        Returns:
+            Dict indicating push success or dry-run status
+            
+        Raises:
+            RuntimeError: If git command fails
+        """
         if dry_run or self.read_only:
             return {"dry_run": True, "would_push": {"remote": remote, "branch": branch}}
         flags = " -u" if set_upstream else ""
