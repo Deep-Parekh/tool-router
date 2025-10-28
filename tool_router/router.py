@@ -2,9 +2,10 @@ from __future__ import annotations
 from typing import Any, Iterable
 import time
 import anyio
+import traceback
 from .schema import ToolCall, ToolResult, ToolError, Diagnostics
 from .settings import RouterConfig
-from .logger import get_logger
+from .logger import get_logger, get_performance_tracker, get_audit_logger
 from .clients import ToolClient
 from .clients.local_fs import LocalFSClient
 from .vcs.git_client import GitClient
@@ -22,8 +23,20 @@ class ToolRouter:
     """
     def __init__(self, config: RouterConfig) -> None:
         self.config = config
-        self.logger = get_logger(__name__, json=config.log_json)
+        self.logger = get_logger(__name__, json=config.log_json, level=config.log_level)
+        self.performance_tracker = get_performance_tracker(self.logger)
+        self.audit_logger = get_audit_logger(self.logger)
         self.clients: dict[str, ToolClient] = {}
+
+        # Log router initialization
+        self.logger.info(
+            "router_initialized",
+            repo_root=config.repo_root,
+            read_only=config.read_only,
+            log_level=config.log_level,
+            audit_enabled=config.enable_audit_logging,
+            metrics_enabled=config.enable_performance_metrics
+        )
 
         # Register default clients
         self.register_client(LocalFSClient(config.repo_root, read_only=config.read_only))
@@ -35,6 +48,8 @@ class ToolRouter:
             "file.": "fs.",
             "filesystem.": "fs.",
         }
+        
+        self.logger.info("router_clients_registered", client_count=len(self.clients))
 
     # ------------------------------------------------------------------
     def register_client(self, client: ToolClient) -> None:
@@ -44,16 +59,29 @@ class ToolRouter:
             client: The tool client to register. Must have a unique namespace.
         """
         self.clients[client.namespace] = client
+        self.logger.info("client_registered", namespace=client.namespace, client_type=type(client).__name__)
 
     def list_tools(self) -> list[str]:
         """List all available tools from clients that are currently functional."""
         tools: list[str] = []
+        unavailable_clients = []
+        
         for namespace, client in self.clients.items():
             try:
                 if self._is_client_available(client):
-                    tools.extend(list(client.list_tools()))
+                    client_tools = list(client.list_tools())
+                    tools.extend(client_tools)
+                    self.logger.debug("client_tools_listed", namespace=namespace, tool_count=len(client_tools))
+                else:
+                    unavailable_clients.append(namespace)
             except Exception as e:
-                self.logger.debug(f"Client {namespace} unavailable: {e}")
+                self.logger.warning("client_unavailable", namespace=namespace, error=str(e))
+                unavailable_clients.append(namespace)
+        
+        if unavailable_clients:
+            self.logger.info("unavailable_clients", clients=unavailable_clients)
+        
+        self.logger.info("tools_listed", total_tools=len(tools), available_clients=len(self.clients) - len(unavailable_clients))
         return sorted(tools)
 
     def _is_client_available(self, client: ToolClient) -> bool:
@@ -111,37 +139,110 @@ class ToolRouter:
         Returns:
             ToolResult: Success or error result with diagnostics
         """
+        # Start performance tracking
+        correlation_id = None
+        if self.config.enable_performance_metrics:
+            correlation_id = self.performance_tracker.start_timer(
+                "tool_call",
+                tool_name=call.name,
+                dry_run=call.dry_run or self.config.read_only
+            )
+        
+        # Audit logging
+        if self.config.enable_audit_logging:
+            audit_correlation_id = self.audit_logger.log_tool_call(
+                call.name,
+                call.arguments,
+                user_context={"repo_root": self.config.repo_root, "read_only": self.config.read_only}
+            )
+        
         t0 = time.perf_counter()
         name = self._normalize_name(call.name)
         namespace = name.split(".", 1)[0]
 
+        self.logger.info(
+            "tool_call_started",
+            tool_name=name,
+            namespace=namespace,
+            dry_run=call.dry_run or self.config.read_only,
+            correlation_id=correlation_id
+        )
+
         client = self.clients.get(namespace)
         if not client:
+            error_msg = f"No client registered for namespace '{namespace}'"
+            self.logger.error("unknown_namespace", namespace=namespace, available_namespaces=list(self.clients.keys()))
+            
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=False, error="unknown_namespace")
+            
             return ToolResult(
                 ok=False,
-                error=ToolError(code="UNKNOWN_TOOL", message=f"No client registered for namespace '{namespace}'"),
+                error=ToolError(code="UNKNOWN_TOOL", message=error_msg),
             )
 
         try:
-            result = await client.invoke(name, call.arguments, dry_run=call.dry_run or self.config.read_only, timeout_s=call.timeout_s or self.config.default_timeout_s)
+            result = await client.invoke(
+                name, 
+                call.arguments, 
+                dry_run=call.dry_run or self.config.read_only, 
+                timeout_s=call.timeout_s or self.config.default_timeout_s
+            )
+            
             duration_ms = int((time.perf_counter() - t0) * 1000)
+            
+            self.logger.info(
+                "tool_call_success",
+                tool_name=name,
+                namespace=namespace,
+                duration_ms=duration_ms,
+                correlation_id=correlation_id
+            )
+            
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=True)
+            
             return ToolResult(
                 ok=True,
                 content=result,
                 diagnostics=Diagnostics(backend=namespace, tool_id=name, duration_ms=duration_ms),
             )
+            
         except PermissionError as e:
+            self.logger.error("permission_error", tool_name=name, error=str(e), traceback=traceback.format_exc())
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=False, error="permission_error")
             return ToolResult(ok=False, error=ToolError(code="IO_ERROR", message=str(e)))
+            
         except FileNotFoundError as e:
+            self.logger.error("file_not_found", tool_name=name, error=str(e), traceback=traceback.format_exc())
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=False, error="file_not_found")
             return ToolResult(ok=False, error=ToolError(code="IO_ERROR", message=str(e)))
+            
         except ValueError as e:
+            self.logger.error("invalid_arguments", tool_name=name, error=str(e), arguments=call.arguments, traceback=traceback.format_exc())
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=False, error="invalid_arguments")
             return ToolResult(ok=False, error=ToolError(code="INVALID_ARGS", message=str(e)))
+            
         except NotImplementedError as e:
+            self.logger.error("not_implemented", tool_name=name, error=str(e), traceback=traceback.format_exc())
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=False, error="not_implemented")
             return ToolResult(ok=False, error=ToolError(code="UNAVAILABLE", message=str(e)))
+            
         except RuntimeError as e:
             # Could be git errors or subprocess failures
+            self.logger.error("runtime_error", tool_name=name, error=str(e), traceback=traceback.format_exc())
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=False, error="runtime_error")
             return ToolResult(ok=False, error=ToolError(code="INTERNAL", message=str(e)))
+            
         except Exception as e:
+            self.logger.error("unexpected_error", tool_name=name, error=repr(e), traceback=traceback.format_exc())
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=False, error="unexpected_error")
             return ToolResult(ok=False, error=ToolError(code="INTERNAL", message=repr(e)))
 
     def _normalize_name(self, name: str) -> str:
@@ -160,5 +261,13 @@ class ToolRouter:
 
     async def close(self) -> None:
         """Close all clients and cleanup resources."""
-        for client in self.clients.values():
-            await client.close()
+        self.logger.info("router_closing", client_count=len(self.clients))
+        
+        for namespace, client in self.clients.items():
+            try:
+                await client.close()
+                self.logger.debug("client_closed", namespace=namespace)
+            except Exception as e:
+                self.logger.error("client_close_error", namespace=namespace, error=str(e))
+        
+        self.logger.info("router_closed")

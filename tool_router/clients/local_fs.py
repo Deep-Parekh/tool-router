@@ -4,6 +4,8 @@ from . import ToolClient
 from pathlib import Path
 import os, io, json, stat, time
 import asyncio
+import traceback
+from ..logger import get_logger
 
 SAFE_DEFAULT_FILE_MODE = 0o644
 
@@ -14,6 +16,13 @@ class LocalFSClient(ToolClient):
     def __init__(self, repo_root: str, *, read_only: bool = False) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.read_only = read_only
+        self.logger = get_logger(__name__)
+        
+        self.logger.info(
+            "fs_client_initialized",
+            repo_root=str(self.repo_root),
+            read_only=read_only
+        )
 
     # ---- Tool listing -----------------------------------------------------
     def list_tools(self) -> Iterable[str]:
@@ -47,6 +56,12 @@ class LocalFSClient(ToolClient):
         """
         p = (self.repo_root / path).resolve()
         if not str(p).startswith(str(self.repo_root)):
+            self.logger.warning(
+                "path_traversal_attempt",
+                requested_path=path,
+                resolved_path=str(p),
+                repo_root=str(self.repo_root)
+            )
             raise PermissionError(f"Path out of sandbox: {p}")
         return p
 
@@ -66,21 +81,43 @@ class LocalFSClient(ToolClient):
         Raises:
             ValueError: If tool name is unknown
         """
-        if name == "fs.list_dir":
-            return self._list_dir(**arguments)
-        if name == "fs.read_file":
-            return self._read_file(**arguments)
-        if name == "fs.stat":
-            return self._stat(**arguments)
-        if name == "fs.write_file":
-            return await self._write_file(**arguments, dry_run=dry_run)
-        if name == "fs.ensure_dir":
-            return await self._ensure_dir(**arguments, dry_run=dry_run)
-        if name == "fs.delete":
-            return await self._delete(**arguments, dry_run=dry_run)
-        if name == "fs.apply_patch":
-            return await self._apply_patch(**arguments, dry_run=dry_run)
-        raise ValueError(f"Unknown fs tool: {name}")
+        self.logger.info(
+            "fs_tool_invoke",
+            tool_name=name,
+            dry_run=dry_run,
+            read_only=self.read_only
+        )
+        
+        try:
+            if name == "fs.list_dir":
+                result = self._list_dir(**arguments)
+            elif name == "fs.read_file":
+                result = self._read_file(**arguments)
+            elif name == "fs.stat":
+                result = self._stat(**arguments)
+            elif name == "fs.write_file":
+                result = await self._write_file(**arguments, dry_run=dry_run)
+            elif name == "fs.ensure_dir":
+                result = await self._ensure_dir(**arguments, dry_run=dry_run)
+            elif name == "fs.delete":
+                result = await self._delete(**arguments, dry_run=dry_run)
+            elif name == "fs.apply_patch":
+                result = await self._apply_patch(**arguments, dry_run=dry_run)
+            else:
+                self.logger.error("unknown_fs_tool", tool_name=name)
+                raise ValueError(f"Unknown fs tool: {name}")
+            
+            self.logger.info("fs_tool_success", tool_name=name)
+            return result
+            
+        except Exception as e:
+            self.logger.error(
+                "fs_tool_error",
+                tool_name=name,
+                error=str(e),
+                traceback=traceback.format_exc()
+            )
+            raise
 
     async def close(self) -> None:
         """Close the filesystem client (no resources to cleanup)."""

@@ -3,6 +3,8 @@ from typing import Iterable, Any
 from ..clients import ToolClient
 from pathlib import Path
 import subprocess, shlex, os
+import traceback
+from ..logger import get_logger
 
 class GitClient(ToolClient):
     """Implements git.* operations via the system `git` executable.
@@ -15,6 +17,13 @@ class GitClient(ToolClient):
     def __init__(self, repo_root: str, *, read_only: bool = False) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.read_only = read_only
+        self.logger = get_logger(__name__)
+        
+        self.logger.info(
+            "git_client_initialized",
+            repo_root=str(self.repo_root),
+            read_only=read_only
+        )
 
     def list_tools(self) -> Iterable[str]:
         """List all available git tools.
@@ -33,8 +42,37 @@ class GitClient(ToolClient):
         Returns:
             Tuple of (return_code, stdout, stderr)
         """
-        proc = subprocess.run(shlex.split(cmd), cwd=self.repo_root, capture_output=True, text=True)
-        return proc.returncode, proc.stdout, proc.stderr
+        self.logger.debug("git_command_executing", command=cmd, repo_root=str(self.repo_root))
+        
+        try:
+            proc = subprocess.run(shlex.split(cmd), cwd=self.repo_root, capture_output=True, text=True)
+            
+            self.logger.debug(
+                "git_command_completed",
+                command=cmd,
+                return_code=proc.returncode,
+                stdout_length=len(proc.stdout),
+                stderr_length=len(proc.stderr)
+            )
+            
+            if proc.returncode != 0:
+                self.logger.warning(
+                    "git_command_failed",
+                    command=cmd,
+                    return_code=proc.returncode,
+                    stderr=proc.stderr
+                )
+            
+            return proc.returncode, proc.stdout, proc.stderr
+            
+        except Exception as e:
+            self.logger.error(
+                "git_command_error",
+                command=cmd,
+                error=str(e),
+                traceback=traceback.format_exc()
+            )
+            raise
 
     async def invoke(self, name: str, arguments: dict[str, Any], *, dry_run: bool, timeout_s: float | None) -> dict:
         """Invoke a git tool by name.
@@ -51,19 +89,41 @@ class GitClient(ToolClient):
         Raises:
             ValueError: If tool name is unknown
         """
-        if name == "git.status":
-            return self._status()
-        if name == "git.add":
-            return await self._add(**arguments, dry_run=dry_run)
-        if name == "git.commit":
-            return await self._commit(**arguments, dry_run=dry_run)
-        if name == "git.branch":
-            return await self._branch(**arguments, dry_run=dry_run)
-        if name == "git.checkout":
-            return await self._checkout(**arguments, dry_run=dry_run)
-        if name == "git.push":
-            return await self._push(**arguments, dry_run=dry_run)
-        raise ValueError(f"Unknown git tool: {name}")
+        self.logger.info(
+            "git_tool_invoke",
+            tool_name=name,
+            dry_run=dry_run,
+            read_only=self.read_only
+        )
+        
+        try:
+            if name == "git.status":
+                result = self._status()
+            elif name == "git.add":
+                result = await self._add(**arguments, dry_run=dry_run)
+            elif name == "git.commit":
+                result = await self._commit(**arguments, dry_run=dry_run)
+            elif name == "git.branch":
+                result = await self._branch(**arguments, dry_run=dry_run)
+            elif name == "git.checkout":
+                result = await self._checkout(**arguments, dry_run=dry_run)
+            elif name == "git.push":
+                result = await self._push(**arguments, dry_run=dry_run)
+            else:
+                self.logger.error("unknown_git_tool", tool_name=name)
+                raise ValueError(f"Unknown git tool: {name}")
+            
+            self.logger.info("git_tool_success", tool_name=name)
+            return result
+            
+        except Exception as e:
+            self.logger.error(
+                "git_tool_error",
+                tool_name=name,
+                error=str(e),
+                traceback=traceback.format_exc()
+            )
+            raise
 
     async def close(self) -> None:
         """Close the git client (no resources to cleanup)."""

@@ -2,11 +2,13 @@ from __future__ import annotations
 import json
 import sys
 import asyncio
+import traceback
+import time
 from typing import Any, Dict, Optional
 from ..router import ToolRouter
 from ..settings import RouterConfig
 from ..schema import ToolCall, ToolResult
-from ..logger import get_logger
+from ..logger import get_logger, get_performance_tracker, get_audit_logger
 
 
 class JSONRPCServer:
@@ -27,19 +29,29 @@ class JSONRPCServer:
         """
         self.config = config
         self.router = ToolRouter(config)
-        self.logger = get_logger(__name__, json=config.log_json)
+        self.logger = get_logger(__name__, json=config.log_json, level=config.log_level)
+        self.performance_tracker = get_performance_tracker(self.logger)
+        self.audit_logger = get_audit_logger(self.logger)
         self.running = False
+        
+        self.logger.info(
+            "jsonrpc_server_initialized",
+            repo_root=config.repo_root,
+            read_only=config.read_only,
+            log_level=config.log_level
+        )
 
     async def start(self) -> None:
         """Start the JSON-RPC server and begin processing requests from stdin."""
         self.running = True
-        self.logger.info("JSON-RPC server started")
+        self.logger.info("jsonrpc_server_started")
         
         try:
             while self.running:
                 # Read a line from stdin
                 line = await self._read_line()
                 if not line:
+                    self.logger.info("jsonrpc_server_eof_received")
                     break
                 
                 # Process the JSON-RPC request
@@ -50,9 +62,13 @@ class JSONRPCServer:
                     print(json.dumps(response), flush=True)
                     
         except KeyboardInterrupt:
-            self.logger.info("Server interrupted by user")
+            self.logger.info("jsonrpc_server_interrupted")
         except Exception as e:
-            self.logger.error(f"Server error: {e}")
+            self.logger.error(
+                "jsonrpc_server_error",
+                error=str(e),
+                traceback=traceback.format_exc()
+            )
         finally:
             await self.stop()
 
@@ -60,7 +76,7 @@ class JSONRPCServer:
         """Stop the JSON-RPC server and cleanup resources."""
         self.running = False
         await self.router.close()
-        self.logger.info("JSON-RPC server stopped")
+        self.logger.info("jsonrpc_server_stopped")
 
     async def _read_line(self) -> Optional[str]:
         """Read a line from stdin asynchronously."""
@@ -76,13 +92,23 @@ class JSONRPCServer:
         Returns:
             JSON-RPC response dict, or None for notifications
         """
+        correlation_id = None
+        if self.config.enable_performance_metrics:
+            correlation_id = self.performance_tracker.start_timer("jsonrpc_request")
+        
         try:
             request = json.loads(request_str)
         except json.JSONDecodeError as e:
+            self.logger.error("jsonrpc_parse_error", error=str(e), request_preview=request_str[:100])
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=False, error="parse_error")
             return self._error_response(None, -32700, "Parse error", str(e))
         
         # Validate JSON-RPC 2.0 structure
         if not isinstance(request, dict):
+            self.logger.error("jsonrpc_invalid_request", request_type=type(request).__name__)
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=False, error="invalid_request")
             return self._error_response(None, -32600, "Invalid Request", "Request must be an object")
         
         request_id = request.get("id")
@@ -90,7 +116,17 @@ class JSONRPCServer:
         params = request.get("params", {})
         
         if not method:
+            self.logger.error("jsonrpc_missing_method", request_id=request_id)
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=False, error="missing_method")
             return self._error_response(request_id, -32600, "Invalid Request", "Missing method")
+        
+        self.logger.info(
+            "jsonrpc_request_received",
+            method=method,
+            request_id=request_id,
+            correlation_id=correlation_id
+        )
         
         # Handle the request
         try:
@@ -101,12 +137,27 @@ class JSONRPCServer:
             elif method == "ping":
                 result = await self._handle_ping(params)
             else:
+                self.logger.warning("jsonrpc_unknown_method", method=method, request_id=request_id)
+                if correlation_id:
+                    self.performance_tracker.end_timer(correlation_id, success=False, error="unknown_method")
                 return self._error_response(request_id, -32601, "Method not found", f"Unknown method: {method}")
+            
+            self.logger.info("jsonrpc_request_success", method=method, request_id=request_id)
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=True)
             
             return self._success_response(request_id, result)
             
         except Exception as e:
-            self.logger.error(f"Error handling {method}: {e}")
+            self.logger.error(
+                "jsonrpc_request_error",
+                method=method,
+                request_id=request_id,
+                error=str(e),
+                traceback=traceback.format_exc()
+            )
+            if correlation_id:
+                self.performance_tracker.end_timer(correlation_id, success=False, error="request_error")
             return self._error_response(request_id, -32603, "Internal error", str(e))
 
     async def _handle_route(self, params: Dict[str, Any]) -> Dict[str, Any]:
